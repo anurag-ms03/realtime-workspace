@@ -24,7 +24,7 @@ def get_current_user(
             detail="Invalid or expired token",
         )
         
-        # ── Blacklist check ────────────────────────────────────────────────────
+    # ── Blacklist check ────────────────────────────────────────────────────
     jti = payload.get("jti")
     if not jti or is_blacklisted(jti):
         raise HTTPException(

@@ -8,6 +8,7 @@ import json
 from sqlalchemy.orm import Session
 from fastapi import HTTPException, status
 
+from app.core.cache import cache_delete_pattern, cache_get, cache_set, cache_delete
 from app.events import (
     publish_event,
     TaskCreatedEvent, TaskCreatedPayload,
@@ -25,7 +26,8 @@ from app.schemas.workspace import (
     TaskCreate, TaskUpdate,
 )
 
-
+WORKSPACE_CACHE_TTL = 60  # seconds — short TTL since audit logging means writes are frequent-ish
+PROJECT_LIST_CACHE_TTL = 30  # seconds — shorter than workspace detail since this list changes more often
 # Module-level: capture the main event loop at import time (runs in main thread)
 _main_loop: asyncio.AbstractEventLoop = None
 
@@ -38,28 +40,6 @@ def _get_main_loop() -> asyncio.AbstractEventLoop:
         raise RuntimeError("Main event loop not registered. Call _set_main_loop() at startup.")
     return _main_loop
 
-from app.events import publish_event, TaskCreatedEvent, TaskCreatedPayload
-
-from datetime import datetime
-from app.events import (
-    publish_event,
-    TaskUpdatedEvent, TaskUpdatedPayload,
-    TaskCompletedEvent, TaskCompletedPayload,
-)
-
-from app.models.workspace import (
-    Workspace, WorkspaceMember, Project, Task, AuditLog,
-    WorkspaceRole, TaskStatus,
-)
-from app.models.user import User
-from app.schemas.workspace import (
-    WorkspaceCreate, WorkspaceUpdate,
-    ProjectCreate, ProjectUpdate,
-    TaskCreate, TaskUpdate,
-)
-
-
-import json
 
 def _audit(db, user_id, entity_type, entity_id, action, changes=None, ip=None):
     log = AuditLog(
@@ -122,13 +102,45 @@ def list_user_workspaces(db: Session, user_id: UUID,
     return items, total
 
 
-def get_workspace_by_slug(db: Session, slug: str, current_user: User) -> Workspace:
+def get_workspace_by_slug(db: Session, slug: str, current_user: User) -> dict:
+    cache_key = f"workspace:slug:{slug}"
+    cached = cache_get(cache_key)
+    if cached:
+        # Cache hit still requires a live membership check — never let caching
+        # bypass authorization.
+        get_member_or_403(db, UUID(cached["id"]), current_user.id)
+        return cached
+
     workspace = db.query(Workspace).filter(
         Workspace.slug == slug, Workspace.is_active == True).first()
     if not workspace:
         raise HTTPException(status_code=404, detail="Workspace not found")
     get_member_or_403(db, workspace.id, current_user.id)
-    return workspace
+
+    members = db.query(WorkspaceMember).filter(
+        WorkspaceMember.workspace_id == workspace.id).all()
+
+    data = {
+        "id": str(workspace.id),
+        "name": workspace.name,
+        "slug": workspace.slug,
+        "description": workspace.description,
+        "is_active": workspace.is_active,
+        "created_at": workspace.created_at,
+        "updated_at": workspace.updated_at,
+        "members": [
+            {
+                "id": str(m.id),
+                "user_id": str(m.user_id),
+                "role": m.role.value,
+                "joined_at": m.joined_at,
+            }
+            for m in members
+        ],
+    }
+
+    cache_set(cache_key, data, ttl_seconds=WORKSPACE_CACHE_TTL)
+    return data
 
 
 def update_workspace(db: Session, workspace_id: UUID, data: WorkspaceUpdate,
@@ -146,6 +158,7 @@ def update_workspace(db: Session, workspace_id: UUID, data: WorkspaceUpdate,
     _audit(db, current_user.id, "workspace", workspace_id, "updated", changes, ip)
     db.commit()
     db.refresh(workspace)
+    cache_delete(f"workspace:slug:{workspace.slug}")
     return workspace
 
 
@@ -160,6 +173,7 @@ def delete_workspace(db: Session, workspace_id: UUID,
     workspace.updated_at = datetime.utcnow()
     _audit(db, current_user.id, "workspace", workspace_id, "deleted", None, ip)
     db.commit()
+    cache_delete(f"workspace:slug:{workspace.slug}")
 
 
 def add_member(db: Session, workspace_id: UUID, target_user: User,
@@ -177,6 +191,10 @@ def add_member(db: Session, workspace_id: UUID, target_user: User,
            {"user_id": str(target_user.id), "role": role.value}, ip)
     db.commit()
     db.refresh(new_member)
+
+    workspace = db.query(Workspace).filter(Workspace.id == workspace_id).first()
+    cache_delete(f"workspace:slug:{workspace.slug}")
+
     return new_member
 
 
@@ -193,6 +211,7 @@ def create_project(db: Session, workspace_id: UUID, data: ProjectCreate,
            {"name": data.name}, ip)
     db.commit()
     db.refresh(project)
+    cache_delete_pattern(f"projects:{workspace_id}:*")
     return project
 
 
@@ -200,12 +219,35 @@ def list_projects(db: Session, workspace_id: UUID, current_user: User,
                   include_archived: bool = False,
                   page: int = 1, page_size: int = 20) -> Tuple[List, int]:
     get_member_or_403(db, workspace_id, current_user.id)
+
+    cache_key = f"projects:{workspace_id}:page{page}:size{page_size}:archived{include_archived}"
+    cached = cache_get(cache_key)
+    if cached:
+        return cached["items"], cached["total"]
+
     query = db.query(Project).filter(Project.workspace_id == workspace_id)
     if not include_archived:
         query = query.filter(Project.is_archived == False)
     total = query.count()
     items = query.order_by(Project.created_at.desc()) \
                  .offset((page - 1) * page_size).limit(page_size).all()
+
+    # Serialize to plain dicts for caching — ORM objects aren't JSON-serializable
+    serialized = [
+        {
+            "id": str(p.id),
+            "workspace_id": str(p.workspace_id),
+            "name": p.name,
+            "description": p.description,
+            "is_archived": p.is_archived,
+            "created_by": str(p.created_by) if p.created_by else None,
+            "created_at": p.created_at,
+            "updated_at": p.updated_at,
+        }
+        for p in items
+    ]
+    cache_set(cache_key, {"items": serialized, "total": total}, ttl_seconds=PROJECT_LIST_CACHE_TTL)
+
     return items, total
 
 
@@ -233,6 +275,7 @@ def update_project(db: Session, workspace_id: UUID, project_id: UUID,
     _audit(db, current_user.id, "project", project_id, "updated", changes, ip)
     db.commit()
     db.refresh(project)
+    cache_delete_pattern(f"projects:{workspace_id}:*")
     return project
 
 
@@ -244,6 +287,7 @@ def delete_project(db: Session, workspace_id: UUID, project_id: UUID,
     db.delete(project)
     _audit(db, current_user.id, "project", project_id, "deleted", None, ip)
     db.commit()
+    cache_delete_pattern(f"projects:{workspace_id}:*")
 
 
 # ── Task ──────────────────────────────────────────────────────────────────────

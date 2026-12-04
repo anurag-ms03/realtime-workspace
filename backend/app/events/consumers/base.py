@@ -3,6 +3,7 @@ import logging
 from abc import ABC, abstractmethod
 import aio_pika
 from aio_pika.abc import AbstractIncomingMessage
+import structlog
 from app.events import exchanges as ex
 from app.events.idempotency import is_duplicate
 
@@ -25,11 +26,19 @@ class BaseConsumer(ABC):
 
     async def _on_message(self, message: AbstractIncomingMessage) -> None:
         retry_count = int(message.headers.get("x-retry-count", 0))
+        structlog.contextvars.clear_contextvars()
 
         try:
             body = json.loads(message.body.decode())
             event_type = body.get("event_type", "unknown")
             event_id = body.get("event_id", "unknown")
+
+            structlog.contextvars.bind_contextvars(
+                request_id=body.get("request_id"),
+                event_id=event_id,
+                event_type=event_type,
+                queue=self.queue_name,
+            )
 
             logger.info(
                 f"[{self.queue_name}] Received event | "

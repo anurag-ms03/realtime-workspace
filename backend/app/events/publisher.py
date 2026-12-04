@@ -1,5 +1,6 @@
 import json
 import logging
+import structlog
 from aio_pika import Message, DeliveryMode
 from app.events.connection import rabbitmq_manager
 from app.events.schemas import EventBase
@@ -20,6 +21,7 @@ async def publish_event(event: EventBase) -> None:
     try:
         exchange = await channel.get_exchange(ex.TASK_EVENTS_EXCHANGE)
 
+        event.request_id = structlog.contextvars.get_contextvars().get("request_id")
         body = event.model_dump_json().encode()
 
         message = Message(

@@ -1,7 +1,12 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from app.middleware.rate_limit import RateLimitMiddleware
+from app.middleware.request_id import RequestIDMiddleware
+from app.core.logging import configure_logging
+
 from sqlalchemy import text
 import redis
+from app.core.redis_client import redis_client
 from app.core.config import settings
 from app.db.session import engine
 from app.api.v1.router import api_router
@@ -11,8 +16,7 @@ from app.ws.router import router as ws_router
 from app.core.celery_app import celery_app
 import httpx
 
-import logging
-logging.basicConfig(level=logging.INFO)
+configure_logging()
 
 
 app = FastAPI(
@@ -22,6 +26,10 @@ app = FastAPI(
     redoc_url="/api/redoc",
 )
 
+# Registered first → runs inner. CORS is registered after so it wraps this,
+# ensuring 429 responses still carry CORS headers for browser clients.
+app.add_middleware(RateLimitMiddleware)
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:3000", "http://localhost:5173"],
@@ -29,6 +37,8 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+app.add_middleware(RequestIDMiddleware)
 
 app.include_router(api_router)
 app.include_router(ws_router)
@@ -41,8 +51,7 @@ async def startup_event():
     print("✅ PostgreSQL connected")
 
     # ── Redis ──────────────────────────────────────────────────────────────
-    r = redis.from_url(settings.REDIS_URL)
-    r.ping()
+    redis_client.ping()
     print("✅ Redis connected")
 
     try:

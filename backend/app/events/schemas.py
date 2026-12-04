@@ -22,6 +22,7 @@ class EventBase(BaseModel):
     event_type: str
     occurred_at: datetime = Field(default_factory=_now)
     version:    int      = 1        # bump when payload shape changes
+    request_id: Optional[str] = None
 
 
 # ── Payloads ───────────────────────────────────────────────────────────────
