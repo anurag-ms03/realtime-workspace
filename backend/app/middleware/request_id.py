@@ -1,6 +1,7 @@
 import time
 import uuid
 
+import sentry_sdk
 import structlog
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
@@ -14,17 +15,28 @@ class RequestIDMiddleware(BaseHTTPMiddleware):
 
         structlog.contextvars.clear_contextvars()
         structlog.contextvars.bind_contextvars(request_id=request_id)
+        sentry_sdk.set_tag("request_id", request_id)
 
         start = time.perf_counter()
-        response = await call_next(request)
-        duration_ms = round((time.perf_counter() - start) * 1000, 2)
+        try:
+            response = await call_next(request)
+        except Exception:
+            logger.exception(
+                "request_failed", method=request.method, path=request.url.path
+            )
+            with sentry_sdk.new_scope() as scope:
+                scope.set_tag("request_id", request_id)
+            raise
 
+        duration_ms = round((time.perf_counter() - start) * 1000, 2)
         response.headers["X-Request-ID"] = request_id
-        logger.info(
-            "request_completed",
-            method=request.method,
-            path=request.url.path,
-            status=response.status_code,
-            duration_ms=duration_ms,
-        )
+
+        if request.url.path != "/metrics":
+            logger.info(
+                "request_completed",
+                method=request.method,
+                path=request.url.path,
+                status=response.status_code,
+                duration_ms=duration_ms,
+            )
         return response

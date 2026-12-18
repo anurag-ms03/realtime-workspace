@@ -3,9 +3,11 @@ import logging
 from abc import ABC, abstractmethod
 import aio_pika
 from aio_pika.abc import AbstractIncomingMessage
+import sentry_sdk
 import structlog
 from app.events import exchanges as ex
-from app.events.idempotency import is_duplicate
+from app.events.idempotency import clear_event, is_duplicate
+from app.core.metrics import EVENTS_CONSUMED
 
 logger = logging.getLogger(__name__)
 
@@ -47,11 +49,13 @@ class BaseConsumer(ABC):
             
              # ── Idempotency check ──────────────────────────────────────────
             if await is_duplicate(event_id, self.queue_name):
+                EVENTS_CONSUMED.labels(self.queue_name, event_type, "duplicate").inc()   
                 await message.ack()   # ack so it leaves the queue
                 return                # skip processing entirely
 
             await self.handle_event(event_type, body)
             await message.ack()
+            EVENTS_CONSUMED.labels(self.queue_name, event_type, "ack").inc()
 
             logger.info(
                 f"[{self.queue_name}] ACK | type={event_type} id={event_id}"
@@ -63,13 +67,25 @@ class BaseConsumer(ABC):
                 f"retry={retry_count} error={e}"
             )
             await self._handle_failure(message, retry_count, e)
-
+    
     async def _handle_failure(
         self,
         message: AbstractIncomingMessage,
         retry_count: int,
         error: Exception,
-    ) -> None:
+     ) -> None:
+        event_type = structlog.contextvars.get_contextvars().get("event_type", "unknown")
+        event_id = structlog.contextvars.get_contextvars().get("event_id")
+        if event_id:
+            try:
+                # The claim was taken before processing. The work didn't
+                # complete, so release it, otherwise the retry is skipped.
+                await clear_event(event_id, self.queue_name)
+            except Exception as clear_err:
+                logger.warning(
+                    f"[{self.queue_name}] Could not release idempotency claim | "
+                    f"error={clear_err}"
+                )       
         next_retry = retry_count + 1
 
         if next_retry < self.MAX_RETRIES:
@@ -92,6 +108,7 @@ class BaseConsumer(ABC):
                 routing_key=delay_queue,
             )
             await message.ack()
+            EVENTS_CONSUMED.labels(self.queue_name, event_type, "retry").inc()
             logger.warning(
                 f"[{self.queue_name}] Retry {next_retry}/{self.MAX_RETRIES} "
                 f"scheduled in {delay_ms}ms via {delay_queue}"
@@ -100,6 +117,12 @@ class BaseConsumer(ABC):
         else:
             # Max retries exceeded → DLQ via nack
             await message.nack(requeue=False)
+            EVENTS_CONSUMED.labels(self.queue_name, event_type, "dlq").inc()
+            with sentry_sdk.new_scope() as scope:                     # ← ADD
+                scope.set_tag("queue", self.queue_name)               # ← ADD
+                scope.set_tag("event_type", event_type)               # ← ADD
+                scope.set_tag("request_id", structlog.contextvars.get_contextvars().get("request_id"))
+                scope.capture_exception(error) 
             logger.error(
                 f"[{self.queue_name}] Max retries exceeded → sending to DLQ"
             )

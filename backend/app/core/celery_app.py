@@ -3,11 +3,12 @@ from celery import Celery
 from celery.schedules import crontab
 from celery.signals import (
     before_task_publish,
+    celeryd_init,
     setup_logging,
     task_postrun,
     task_prerun,
 )
-
+from app.core.sentry import init_sentry
 from app.core.config import settings
 from app.core.logging import configure_logging
 
@@ -76,3 +77,7 @@ def _bind_request_id(task=None, task_id=None, **kwargs):
 @task_postrun.connect
 def _clear_context(**kwargs):
     structlog.contextvars.clear_contextvars()
+    
+@celeryd_init.connect
+def _init_sentry_worker(**kwargs):
+    init_sentry()

@@ -5,6 +5,7 @@ from aio_pika import Message, DeliveryMode
 from app.events.connection import rabbitmq_manager
 from app.events.schemas import EventBase
 from app.events import exchanges as ex
+from app.core.metrics import EVENTS_PUBLISHED
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +34,7 @@ async def publish_event(event: EventBase) -> None:
         )
 
         await exchange.publish(message, routing_key=event.event_type)
+        EVENTS_PUBLISHED.labels(event_type=event.event_type).inc()
 
         logger.info(
             f"Event published | type={event.event_type} "

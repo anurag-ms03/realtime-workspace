@@ -3,7 +3,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.middleware.rate_limit import RateLimitMiddleware
 from app.middleware.request_id import RequestIDMiddleware
 from app.core.logging import configure_logging
-
+from prometheus_fastapi_instrumentator import Instrumentator
 from sqlalchemy import text
 import redis
 from app.core.redis_client import redis_client
@@ -14,9 +14,11 @@ from app.events import rabbitmq_manager, declare_topology  # ← ADD
 from app.events.consumer_runner import start_consumers, stop_consumers
 from app.ws.router import router as ws_router
 from app.core.celery_app import celery_app
+from app.core.sentry import init_sentry
 import httpx
 
 configure_logging()
+init_sentry()
 
 
 app = FastAPI(
@@ -38,8 +40,11 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-app.add_middleware(RequestIDMiddleware)
+app.add_middleware(RequestIDMiddleware)     # last add_middleware call = outermost
 
+Instrumentator(excluded_handlers=["/metrics"]).instrument(app).expose(
+    app, include_in_schema=False
+)
 app.include_router(api_router)
 app.include_router(ws_router)
 

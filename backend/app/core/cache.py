@@ -3,14 +3,15 @@ import json
 import functools
 from typing import Optional, Callable, Any
 from app.core.redis_client import redis_client
+from app.core.metrics import CACHE_REQUESTS
 
 CACHE_PREFIX = "cache:"
 
 
 def cache_get(key: str) -> Optional[dict]:
     raw = redis_client.get(f"{CACHE_PREFIX}{key}")
+    CACHE_REQUESTS.labels(result="hit" if raw else "miss").inc()
     return json.loads(raw) if raw else None
-
 
 def cache_set(key: str, value: Any, ttl_seconds: int = 60) -> None:
     redis_client.setex(f"{CACHE_PREFIX}{key}", ttl_seconds, json.dumps(value, default=str))

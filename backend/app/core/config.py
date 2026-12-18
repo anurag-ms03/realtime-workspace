@@ -33,5 +33,9 @@ class Settings(BaseSettings):
             self.CELERY_BROKER_URL = self.RABBITMQ_URL
         if not self.CELERY_RESULT_BACKEND:
             self.CELERY_RESULT_BACKEND = self.REDIS_URL
+            
+    # Sentry (leave SENTRY_DSN empty to disable)
+    SENTRY_DSN: str = ""
+    SENTRY_TRACES_SAMPLE_RATE: float = 0.0   # 0 = errors only, no performance tracing
 
 settings = Settings()

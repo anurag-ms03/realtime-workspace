@@ -2,7 +2,7 @@ import logging
 from typing import Dict, Set
 from uuid import UUID
 from fastapi import WebSocket
-
+from app.core.metrics import WS_CONNECTIONS, WS_CONNECTED_USERS
 logger = logging.getLogger(__name__)
 
 
@@ -79,3 +79,5 @@ class ConnectionManager:
         return [str(uid) for uid in self.get_workspace_members(workspace_id)]
     
 manager = ConnectionManager()
+WS_CONNECTIONS.set_function(lambda: sum(len(c) for c in manager.user_connections.values()))
+WS_CONNECTED_USERS.set_function(lambda: len(manager.user_connections))
